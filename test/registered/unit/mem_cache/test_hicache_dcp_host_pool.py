@@ -26,7 +26,13 @@ from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName, l3_page_span
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
+    HiCacheStorage,
+    PoolName,
+    l3_page_span,
+)
+from sglang.srt.mem_cache.storage.backend_factory import StorageBackendFactory
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
@@ -689,6 +695,77 @@ class TestDsaIndexerHostUnderDcp(CustomTestCase):
         self.assertEqual(
             host.get_data_page(WIDENED_PAGE).numel(),
             host.get_dummy_flat_data_page().numel(),
+        )
+
+
+class TestDcpStorageAttachGate(CustomTestCase):
+    """The DCP attach gate accepts file/mooncake unconditionally; any other
+    backend must opt in by setting HiCacheStorage.supports_dcp_shards."""
+
+    def _attach(self, pool, backend: str) -> HiCacheController:
+        cc = HiCacheController.__new__(HiCacheController)
+        cc.mem_pool_host = cc.storage_host_pool = pool
+        cc.page_size = pool.logical_page_size
+        cc.enable_storage = False
+        cc.host_memory_mode = "cache"
+        cc.storage_stop_event = threading.Event()
+        cc._stop_storage_threads = mock.Mock()
+        cc._start_storage_threads = mock.Mock()
+        cc._create_sync_groups = mock.Mock(return_value=[])
+        cc._generate_storage_config = mock.Mock()
+        with (
+            mock.patch(
+                "sglang.srt.managers.cache_controller.get_memory",
+                return_value=SimpleNamespace(hicache_storage_key_scheme="rank-suffix"),
+            ),
+            mock.patch(
+                "sglang.srt.managers.cache_controller.get_parallel",
+                return_value=SimpleNamespace(attn_dcp_size=pool.dcp_size),
+            ),
+            mock.patch(
+                "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend"
+            ),
+        ):
+            cc.attach_storage_backend(backend)
+        return cc
+
+    def _register_fake_backend(self, name: str, supports_dcp_shards: bool) -> None:
+        backend_class = type(
+            f"FakeStorage_{name}",
+            (HiCacheStorage,),
+            {"supports_dcp_shards": supports_dcp_shards},
+        )
+        StorageBackendFactory._registry[name] = {
+            "loader": lambda: backend_class,
+            "module_path": "test_hicache_dcp_host_pool",
+            "class_name": backend_class.__name__,
+        }
+        self.addCleanup(StorageBackendFactory._registry.pop, name, None)
+
+    def test_gate_accepts_backend_opted_into_dcp_shards(self):
+        self._register_fake_backend("dcp_opt_in_fake", True)
+        pool = _make_host_pool(0, dcp_size=2)
+        cc = self._attach(pool, "dcp_opt_in_fake")
+        self.assertTrue(cc.enable_storage)
+
+    def test_gate_rejects_backend_not_opted_into_dcp_shards(self):
+        self._register_fake_backend("dcp_opt_out_fake", False)
+        pool = _make_host_pool(0, dcp_size=2)
+        with self.assertRaisesRegex(NotImplementedError, "supports_dcp_shards"):
+            self._attach(pool, "dcp_opt_out_fake")
+
+    def test_gate_rejects_unregistered_backend_under_dcp(self):
+        pool = _make_host_pool(0, dcp_size=2)
+        with self.assertRaisesRegex(NotImplementedError, "supports_dcp_shards"):
+            self._attach(pool, "no_such_backend")
+
+    def test_factory_resolves_registered_backend_class(self):
+        self.assertIs(
+            StorageBackendFactory.get_registered_backend_class("file"), HiCacheFile
+        )
+        self.assertFalse(HiCacheFile.supports_dcp_shards)
+        self.assertIsNone(
+            StorageBackendFactory.get_registered_backend_class("no_such_backend")
         )
 
 
