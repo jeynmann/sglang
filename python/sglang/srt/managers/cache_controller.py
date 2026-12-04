@@ -720,9 +720,18 @@ class HiCacheController:
             from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
             if storage_backend not in ("file", "mooncake"):
-                raise NotImplementedError(
-                    "HiCache L3 with DCP requires file or Mooncake storage."
+                from sglang.srt.mem_cache.storage import StorageBackendFactory
+
+                backend_class = StorageBackendFactory.get_registered_backend_class(
+                    storage_backend
                 )
+                if not getattr(backend_class, "supports_dcp_shards", False):
+                    raise NotImplementedError(
+                        "HiCache L3 with DCP requires file or Mooncake storage, "
+                        "or a backend that opts in via "
+                        "HiCacheStorage.supports_dcp_shards; got "
+                        f"{storage_backend!r}."
+                    )
             if (
                 not isinstance(self.storage_host_pool, MLATokenToKVPoolHost)
                 or self.storage_host_pool.kv_buffer is None

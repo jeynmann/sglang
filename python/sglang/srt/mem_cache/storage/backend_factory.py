@@ -3,7 +3,7 @@
 
 import importlib
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
@@ -62,6 +62,23 @@ class StorageBackendFactory:
             "module_path": module_path,
             "class_name": class_name,
         }
+
+    @classmethod
+    def get_registered_backend_class(
+        cls, backend_name: str
+    ) -> Optional[type[HiCacheStorage]]:
+        """Resolve the class of a registered (built-in) backend by name.
+
+        Returns None for unknown or dynamic names, and when the backend's
+        optional runtime is not installed -- creation surfaces that error.
+        """
+        registry_entry = cls._registry.get(backend_name)
+        if registry_entry is None:
+            return None
+        try:
+            return registry_entry["loader"]()
+        except Exception:
+            return None
 
     @classmethod
     def create_backend(

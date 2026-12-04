@@ -400,6 +400,11 @@ class HiCacheStorage(ABC):
     It abstracts the underlying storage mechanism, allowing different implementations to be used.
     """
 
+    # Capability flag: the backend keys MLA KV objects by DCP shard
+    # (HiCacheStorageConfig.dcp_rank) and addresses pages by their logical
+    # span, so the DCP attach gate may accept it. Off by default.
+    supports_dcp_shards: bool = False
+
     def consumes_kv_hints(self) -> bool:
         """Whether lookups and reads should carry request kv_hints in extra_info.
 
