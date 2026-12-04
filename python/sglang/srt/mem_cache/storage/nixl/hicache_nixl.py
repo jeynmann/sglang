@@ -126,7 +126,9 @@ class HiCacheNixl(HiCacheStorage):
         self.is_mla_model = storage_config.is_mla_model
         self.is_zero_copy = False
         self.storage_config = storage_config
-        self.backup_skip = self.is_mla_model and storage_config.tp_rank != 0
+        # MLA objects are shared: one writer per DCP shard in the first DCP
+        # group (tp_rank == dcp_rank); with DCP off that is just tp_rank 0.
+        self.backup_skip = self.is_mla_model and not storage_config.is_storage_writer
         self.enable_storage_metrics = storage_config.enable_storage_metrics
 
         # Drained by get_stats() on the scheduler thread and appended by the
