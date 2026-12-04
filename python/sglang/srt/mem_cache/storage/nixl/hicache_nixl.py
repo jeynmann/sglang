@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    l3_page_span,
 )
 from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.mem_cache.pool_host.mha import AsymmetricMHATokenToKVPoolHost
@@ -1039,7 +1040,9 @@ class HiCacheNixl(HiCacheStorage):
         here so the subsequent transfer reads from the bounce buffer.
         Returns ``([], [])`` on validation failure.
         """
-        page_size = self.mem_pool_host.page_size
+        # Logical slots per key: the widened page under DCP, whose per-rank
+        # translation the host pool applies inside its data-page accessors.
+        page_size = l3_page_span(self.mem_pool_host)
         page_num = len(host_indices) // page_size
 
         if len(keys) == 0 or len(keys) != page_num:
@@ -1130,7 +1133,7 @@ class HiCacheNixl(HiCacheStorage):
         host_indices: torch.Tensor,
         results: List[bool],
     ) -> List[bool]:
-        page_size = self.mem_pool_host.page_size
+        page_size = l3_page_span(self.mem_pool_host)
         page_num = len(host_indices) // page_size
 
         if self.is_zero_copy:
