@@ -843,7 +843,9 @@ class HiCacheNixl(HiCacheStorage):
             return None, [], [], [], 0
 
         host_pool = ctx.host_pool
-        page_size = getattr(host_pool, "page_size", 1) or 1
+        # Logical slots per key: under DCP a draft/indexer pool can widen the
+        # span (l3_page_span), and its accessors translate to local pages.
+        page_size = l3_page_span(host_pool)
 
         if ctx.is_zero_copy:
             key_strs, host_buffers, key_multiplier = self._get_hybrid_zero_copy_buffers(
@@ -895,7 +897,7 @@ class HiCacheNixl(HiCacheStorage):
             yield keys, host_indices
             return
 
-        page_size = getattr(ctx.host_pool, "page_size", 1) or 1
+        page_size = l3_page_span(ctx.host_pool)
         expected = len(keys) * page_size
         if host_indices is None or host_indices.numel() != expected:
             logger.error(
