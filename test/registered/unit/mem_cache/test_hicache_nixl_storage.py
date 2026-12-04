@@ -1953,6 +1953,210 @@ class TestNixlDirectIOPagesOnDisk(TestNixlDirectIOPages):
         self.assertEqual(sizes, {self.PADDED_PAGE_BYTES})
 
 
+class _DictDisk:
+    """In-memory key -> bytes store standing in for a NIXL plugin transfer."""
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+
+    def transfer(self, keys, key_strs, host_buffers, direction):
+        results = []
+        for key, (addr, size) in zip(key_strs, host_buffers):
+            if direction == "WRITE":
+                self.files[key] = ctypes.string_at(addr, size)
+                results.append(True)
+            elif len(self.files.get(key, b"")) >= size:
+                ctypes.memmove(addr, self.files[key], size)
+                results.append(True)
+            else:
+                results.append(False)
+        return results
+
+
+class TestNixlDcpShards(CustomTestCase):
+    """Under DCP each rank writes only its own physical shard, namespaced by
+    dcp_rank, and reads that same shard back; equivalent shards in other DCP
+    groups share the objects (their writers skip)."""
+
+    DCP_SIZE = 2
+    TP_SIZE = 4
+    PHYS_PAGE = 16
+    LAYERS = 2
+    LOGICAL_PAGE = PHYS_PAGE * DCP_SIZE
+    extra_config = {
+        "plugin": {"posix": {"active": True}},
+        "use_direct_io": False,
+        "l3_cleaner_enabled": False,
+    }
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.test_dir, True)
+        self.disk = _DictDisk()
+
+    def _make_hicache(self, tp_rank: int, dcp_rank: int) -> HiCacheNixl:
+        config = HiCacheStorageConfig(
+            tp_rank=tp_rank,
+            tp_size=self.TP_SIZE,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=True,
+            is_page_first_layout=False,
+            model_name="test_model",
+            enable_storage_metrics=False,
+            dcp_size=self.DCP_SIZE,
+            dcp_rank=dcp_rank,
+            logical_page_size=self.LOGICAL_PAGE,
+            extra_config=dict(self.extra_config),
+        )
+        try:
+            cache = HiCacheNixl(storage_config=config, file_path=self.test_dir)
+        except ImportError:
+            self.skipTest("NIXL not available")
+        self.addCleanup(cache.close)
+        cache._batch_xfer = self.disk.transfer
+        return cache
+
+    def _make_pool(self, dcp_rank: int, layout: str) -> MLATokenToKVPoolHost:
+        device = MLATokenToKVPool(
+            size=self.PHYS_PAGE * 8,
+            page_size=self.PHYS_PAGE,
+            dtype=torch.float16,
+            kv_lora_rank=8,
+            qk_rope_head_dim=4,
+            layer_num=self.LAYERS,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        pool = MLATokenToKVPoolHost(
+            device.get_device_pool_infos()[0].buffer_info,
+            host_to_device_ratio=2.0,
+            host_size=0,
+            # The DCP paged allocator hands the host pool the widened page.
+            page_size=self.LOGICAL_PAGE,
+            layout=layout,
+            pin_memory=False,
+            device="cpu",
+            dcp_size=self.DCP_SIZE,
+            dcp_rank=dcp_rank,
+            device_capacity_tokens=device.size,
+            start_layer=device.start_layer,
+            end_layer=device.end_layer,
+            target_layer_num=self.LAYERS,
+            layer_shard_enabled=device.layer_shard_enabled,
+        )
+        self.addCleanup(pool.destroy)
+        return pool
+
+    def test_suffix_namespaces_each_shard_and_opts_in(self):
+        for dcp_rank, tp_rank in ((0, 0), (1, 1)):
+            with self.subTest(dcp_rank=dcp_rank):
+                cache = self._make_hicache(tp_rank, dcp_rank)
+                tag = (
+                    f"_tp{self.TP_SIZE}_dcp{dcp_rank}_{self.DCP_SIZE}"
+                    f"_page{self.LOGICAL_PAGE}"
+                )
+                self.assertIn(tag, cache.config_suffix)
+                self.assertIn(tag, cache.tp_config_suffix)
+        self.assertTrue(HiCacheNixl.supports_dcp_shards)
+
+    def test_only_first_dcp_group_writes(self):
+        # (tp_rank, dcp_rank, expect_skip): tp0/tp1 are the shard writers;
+        # tp2/tp3 hold equivalent shards and share their objects.
+        for tp_rank, dcp_rank, expect_skip in (
+            (0, 0, False),
+            (1, 1, False),
+            (2, 0, True),
+            (3, 1, True),
+        ):
+            with self.subTest(tp_rank=tp_rank, dcp_rank=dcp_rank):
+                cache = self._make_hicache(tp_rank, dcp_rank)
+                self.assertEqual(cache.backup_skip, expect_skip)
+
+    def test_non_writer_batch_set_is_a_noop(self):
+        cache = self._make_hicache(tp_rank=2, dcp_rank=0)
+        indices = torch.arange(self.LOGICAL_PAGE)
+        self.assertEqual(cache.batch_set_v1(["k0"], indices), [True])
+        self.assertEqual(self.disk.files, {})
+
+    def test_register_rejects_non_generic_layout_under_dcp(self):
+        cache = self._make_hicache(tp_rank=0, dcp_rank=0)
+        with self.assertRaisesRegex(NotImplementedError, "generic MLA page layout"):
+            cache.register_mem_pool_host(SimpleNamespace(layout="page_head"))
+
+    def test_shard_round_trip(self):
+        keys = ["page-1", "page-3"]
+        starts = [1, 3]
+        indices = torch.cat(
+            [
+                torch.arange(s * self.LOGICAL_PAGE, (s + 1) * self.LOGICAL_PAGE)
+                for s in starts
+            ]
+        )
+        for layout in ("layer_first", "page_first"):
+            with self.subTest(layout=layout):
+                self.disk.files.clear()
+                generator = torch.Generator().manual_seed(0)
+                expected = {}
+                caches = {}
+                pools = {}
+                for dcp_rank, tp_rank in ((0, 0), (1, 1)):
+                    cache = self._make_hicache(tp_rank, dcp_rank)
+                    pool = self._make_pool(dcp_rank, layout)
+                    cache.register_mem_pool_host(pool)
+                    caches[dcp_rank] = cache
+                    pools[dcp_rank] = pool
+                    for key, start in zip(keys, starts):
+                        page = pool.get_dummy_flat_data_page()
+                        page.view(torch.uint8).copy_(
+                            torch.randint(
+                                0,
+                                256,
+                                page.view(torch.uint8).shape,
+                                dtype=torch.uint8,
+                                generator=generator,
+                            )
+                        )
+                        pool.set_from_flat_data_page(
+                            start * self.LOGICAL_PAGE, page
+                        )
+                        expected[(dcp_rank, key)] = page.clone()
+                    self.assertEqual(
+                        cache.batch_set_v1(keys, indices), [True] * len(keys)
+                    )
+                # Each logical key produced one object per shard, and the stored
+                # bytes are exactly this rank's physical page.
+                self.assertEqual(len(self.disk.files), len(keys) * self.DCP_SIZE)
+                for (dcp_rank, key), page in expected.items():
+                    stored = [
+                        k
+                        for k in self.disk.files
+                        if k.startswith(key) and f"_dcp{dcp_rank}_" in k
+                    ]
+                    self.assertEqual(len(stored), 1)
+                    self.assertEqual(
+                        self.disk.files[stored[0]],
+                        page.view(torch.uint8).numpy().tobytes(),
+                    )
+                # Reads pull each rank's own shard back into its zeroed pool.
+                for dcp_rank in range(self.DCP_SIZE):
+                    pools[dcp_rank].kv_buffer.zero_()
+                    self.assertEqual(
+                        caches[dcp_rank].batch_get_v1(keys, indices),
+                        [True] * len(keys),
+                    )
+                    for key, start in zip(keys, starts):
+                        got = pools[dcp_rank].get_data_page(
+                            start * self.LOGICAL_PAGE
+                        )
+                        self.assertTrue(
+                            torch.equal(got, expected[(dcp_rank, key)]),
+                            f"dcp_rank={dcp_rank} key={key} layout={layout}",
+                        )
+
+
 class TestNixlFileLayout(CustomTestCase):
     """Tests for deterministic NIXL FILE storage path layout."""
 
