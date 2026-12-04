@@ -147,6 +147,17 @@ class HiCacheNixl(HiCacheStorage):
         else:
             self.config_suffix = self.tp_config_suffix
 
+        if storage_config.dcp_size > 1:
+            # Equivalent MLA shards in different DCP groups share an object;
+            # name each shard like the file backend does so ranks never write
+            # different shards under one key.
+            dcp_suffix = (
+                f"_tp{tp_size}_dcp{storage_config.dcp_rank}_{storage_config.dcp_size}"
+                f"_page{storage_config.logical_page_size}"
+            )
+            self.config_suffix += dcp_suffix
+            self.tp_config_suffix += dcp_suffix
+
         sync_mode = getattr(
             nixlBind, "NIXL_THREAD_SYNC_RW", nixlBind.NIXL_THREAD_SYNC_STRICT
         )
