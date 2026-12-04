@@ -473,6 +473,20 @@ class HiCacheNixl(HiCacheStorage):
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self._logical_anchor = False
 
+        if self.storage_config.dcp_size > 1 and mem_pool_host.layout not in (
+            "layer_first",
+            "page_first",
+            "page_first_direct",
+        ):
+            # Under DCP the pool serves storage pages through its logical-page
+            # translation, which MLATokenToKVPoolHost implements for these
+            # layouts only (split KV buffers are rejected pool-side).
+            raise NotImplementedError(
+                "HiCacheNixl with DCP requires a generic MLA page layout "
+                f"(layer_first, page_first, page_first_direct); got "
+                f"{mem_pool_host.layout!r}."
+            )
+
         # enable zero-copy automatically if mem layout is page_first or page_first_direct
         self.is_zero_copy = mem_pool_host.layout in _ZERO_COPY_LAYOUTS
 
