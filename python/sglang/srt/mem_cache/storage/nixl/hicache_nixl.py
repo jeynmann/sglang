@@ -89,6 +89,10 @@ class _HybridPoolContext:
 class HiCacheNixl(HiCacheStorage):
     """HiCacheNixl provides high-performance storage using NIXL plugins."""
 
+    # Objects are namespaced per DCP shard and pages are addressed by their
+    # logical span, so this backend opts in to DCP > 1 at the attach gate.
+    supports_dcp_shards = True
+
     def __init__(
         self,
         storage_config: HiCacheStorageConfig,
